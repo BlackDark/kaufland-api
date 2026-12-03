@@ -63,6 +63,14 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+PDF_HEADING_SCRIPT = """() => {
+  const heading = document.createElement("h1");
+  heading.textContent = "Supermarkt Kaufland – Kassenbon (Receipt)";
+  heading.style.cssText = "font: bold 16px sans-serif; margin: 0 0 8px; color: #111";
+  document.body.prepend(heading);
+}"""
+
+
 def render_receipt(context, detail, destination):
     """Render the purchase and, when present, refund lines as their own files."""
     documents = printable_documents(detail)
@@ -83,6 +91,7 @@ def render_receipt(context, detail, destination):
                 quality=95,
                 full_page=True,
             )
+            page.evaluate(PDF_HEADING_SCRIPT)
             temporary = stem.with_suffix(".pdf.tmp")
             page.pdf(
                 path=str(temporary),
