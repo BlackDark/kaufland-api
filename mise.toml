@@ -6,3 +6,15 @@ uv = "0.13.15"
 [tasks.check]
 description = "Install, lint, and test"
 run = "uv sync --locked && uv run --locked ruff check . && uv run --locked pytest"
+
+[tasks.download]
+description = "Download new receipts and sync PDFs"
+run = "uv run --locked kaufland download"
+
+[tasks.convert]
+description = "Rebuild HTML, JPG, and PDF from local JSON"
+run = "uv run --locked kaufland convert"
+
+[tasks.export-pdfs]
+description = "Export receipt PDFs into YYYY/MM folders"
+run = "uv run --locked kaufland export-pdfs"
