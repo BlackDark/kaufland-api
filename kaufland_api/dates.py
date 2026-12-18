@@ -47,13 +47,17 @@ class DateRange:
     since: date | None = None
     until: date | None = None
 
-    def matches(self, receipt):
+    def contains(self, purchased):
         if self.since is None and self.until is None:
             return True
-        purchased = receipt_date(receipt)
         return (self.since is None or purchased >= self.since) and (
             self.until is None or purchased <= self.until
         )
+
+    def matches(self, receipt):
+        if self.since is None and self.until is None:
+            return True
+        return self.contains(receipt_date(receipt))
 
 
 def resolve_date_range(*, period=None, since=None, until=None, today=None):

@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 from datetime import date, datetime
 from unittest.mock import MagicMock, Mock
@@ -6,12 +7,12 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from kaufland_api import KauflandApi
+from kaufland_api import KauflandApi, convert_receipts, download_receipts, export_pdfs
 from kaufland_api.api import MissingLogin
-from kaufland_api.archive import download_receipts, receipt_destination
+from kaufland_api.archive import receipt_destination
 from kaufland_api.cli import save_auth
 from kaufland_api.dates import DateRange, receipt_date, resolve_date_range
-from kaufland_api.html import receipt_html
+from kaufland_api.html import printable_documents, receipt_html
 
 
 def test_missing_login_has_useful_error():
@@ -219,3 +220,267 @@ def test_download_filters_and_writes_summary(tmp_path, monkeypatch):
     assert saved["positions"][0]["name"] == "Brot"
     assert summary["date"] == "2026-10-01"
     assert summary["items"] == 1
+
+
+def _fake_render_receipt(_context, detail, destination):
+    for index, source in enumerate(printable_documents(detail)):
+        stem = (
+            destination
+            if index == 0
+            else destination.with_name(f"{destination.name}-return-{index}")
+        )
+        stem.with_suffix(".html").write_text(source, encoding="utf-8")
+        stem.with_suffix(".jpg").write_bytes(b"fake-jpg")
+        stem.with_suffix(".pdf").write_bytes(f"pdf:{detail['id']}:{index}".encode())
+
+
+def test_download_skips_complete_receipts_and_avoids_launching_browser(
+    tmp_path, monkeypatch
+):
+    receipts_dir = tmp_path / "receipts"
+    pdfs_dir = tmp_path / "pdfs"
+    transaction = {
+        "id": "r1",
+        "timestamp": "2026-11-28T10:00:00+01:00",
+        "positions": [{"name": "Milch", "total": 99}],
+        "refundPositions": [{"name": "Pfand", "total": -25}],
+        "sum": 74,
+    }
+    api = Mock()
+    api.iter_receipts.return_value = [transaction]
+
+    renderer_mock = MagicMock()
+    monkeypatch.setattr("kaufland_api.archive.renderer", renderer_mock)
+    render_mock = Mock(side_effect=_fake_render_receipt)
+    monkeypatch.setattr("kaufland_api.archive.render_receipt", render_mock)
+
+    # First run renders and exports PDFs (including -return-1)
+    assert download_receipts(
+        api, receipts_dir, progress=lambda _: None, pdf_output=pdfs_dir
+    ) == (1, [])
+    assert renderer_mock.call_count == 1
+    assert render_mock.call_count == 1
+    assert (pdfs_dir / "2026/11/2026-11-28_r1.pdf").is_file()
+    assert (pdfs_dir / "2026/11/2026-11-28_r1-return-1.pdf").is_file()
+
+    # Remove exported PDFs; second run skips rendering & Chromium, but re-syncs PDFs
+    (pdfs_dir / "2026/11/2026-11-28_r1.pdf").unlink()
+    (pdfs_dir / "2026/11/2026-11-28_r1-return-1.pdf").unlink()
+    renderer_mock.reset_mock()
+    render_mock.reset_mock()
+
+    assert download_receipts(
+        api, receipts_dir, progress=lambda _: None, pdf_output=pdfs_dir
+    ) == (0, [])
+    renderer_mock.assert_not_called()
+    render_mock.assert_not_called()
+    assert (pdfs_dir / "2026/11/2026-11-28_r1.pdf").is_file()
+    assert (pdfs_dir / "2026/11/2026-11-28_r1-return-1.pdf").is_file()
+
+    # If a return PDF is missing from archive, receipt is considered incomplete
+    stem = receipt_destination(receipts_dir, {"id": "r1", "date": "2026-11-28"})
+    stem.with_name(f"{stem.name}-return-1.pdf").unlink()
+    assert download_receipts(
+        api, receipts_dir, progress=lambda _: None, pdf_output=pdfs_dir
+    ) == (1, [])
+    assert renderer_mock.call_count == 1
+    assert render_mock.call_count == 1
+
+
+def test_download_same_day_multiple_receipts_and_overwrite(tmp_path, monkeypatch):
+    receipts_dir = tmp_path / "receipts"
+    first = {
+        "id": "morning",
+        "timestamp": "2026-11-28T09:00:00+01:00",
+        "positions": [{"name": "Brot", "total": 200}],
+        "sum": 200,
+    }
+    second = {
+        "id": "evening",
+        "timestamp": "2026-11-28T18:30:00+01:00",
+        "positions": [{"name": "Käse", "total": 350}],
+        "sum": 350,
+    }
+    api = Mock()
+    api.iter_receipts.return_value = [first]
+
+    renderer_mock = MagicMock()
+    monkeypatch.setattr("kaufland_api.archive.renderer", renderer_mock)
+    render_mock = Mock(side_effect=_fake_render_receipt)
+    monkeypatch.setattr("kaufland_api.archive.render_receipt", render_mock)
+
+    assert download_receipts(api, receipts_dir, progress=lambda _: None) == (1, [])
+    assert render_mock.call_count == 1
+
+    # Second purchase on the exact same day must NOT be missed
+    api.iter_receipts.return_value = [first, second]
+    renderer_mock.reset_mock()
+    render_mock.reset_mock()
+
+    assert download_receipts(api, receipts_dir, progress=lambda _: None) == (1, [])
+    assert renderer_mock.call_count == 1
+    assert render_mock.call_count == 1
+    assert render_mock.call_args.args[1]["id"] == "evening"
+    assert (receipts_dir / "2026-11/2026-11-28/2026-11-28_evening.pdf").is_file()
+
+    # overwrite=True re-renders both receipts
+    render_mock.reset_mock()
+    assert download_receipts(
+        api, receipts_dir, overwrite=True, progress=lambda _: None
+    ) == (2, [])
+    assert render_mock.call_count == 2
+
+
+def test_export_pdfs_layouts_filtering_and_idempotency(tmp_path):
+    source = tmp_path / "receipts"
+    dest = tmp_path / "pdfs"
+
+    # Canonical layout (main + return)
+    canonical_dir = source / "2026-11/2026-11-28"
+    canonical_dir.mkdir(parents=True)
+    main_pdf = canonical_dir / "2026-11-28_abc.pdf"
+    return_pdf = canonical_dir / "2026-11-28_abc-return-1.pdf"
+    main_pdf.write_bytes(b"main-v1")
+    return_pdf.write_bytes(b"return-v1")
+
+    # Previous dated layout
+    prev_dir = source / "2026-10-05"
+    prev_dir.mkdir(parents=True)
+    (prev_dir / "2026-10-05_old.pdf").write_bytes(b"old-pdf")
+
+    # Legacy hashed layout
+    legacy_dir = source / "deadbeef"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "summary.json").write_text(
+        json.dumps({"id": "legacy-1", "date": "2025-12-31"}), encoding="utf-8"
+    )
+    (legacy_dir / "receipt.pdf").write_bytes(b"legacy-pdf")
+
+    # Date-filtered export
+    assert export_pdfs(source, dest, since="2026-11-01", until="2026-11-30") == 2
+    assert (dest / "2026/11/2026-11-28_abc.pdf").read_bytes() == b"main-v1"
+    assert (dest / "2026/11/2026-11-28_abc-return-1.pdf").read_bytes() == b"return-v1"
+    assert not (dest / "2026/10").exists()
+    assert not (dest / "2025/12").exists()
+
+    # Full export skips already up-to-date November files and copies the rest
+    assert export_pdfs(source, dest) == 2
+    assert (dest / "2026/10/2026-10-05_old.pdf").read_bytes() == b"old-pdf"
+    assert (dest / "2025/12/2025-12-31_deadbeef.pdf").read_bytes() == b"legacy-pdf"
+
+    # Repeat run copies nothing
+    assert export_pdfs(source, dest) == 0
+
+    # Updating source triggers re-copy
+    main_pdf.write_bytes(b"main-v2-updated")
+    future_ns = main_pdf.stat().st_mtime_ns + 1_000_000_000
+    os.utime(main_pdf, ns=(future_ns, future_ns))
+    assert export_pdfs(source, dest) == 1
+    assert (dest / "2026/11/2026-11-28_abc.pdf").read_bytes() == b"main-v2-updated"
+
+    # Missing source directory returns 0; non-directory raises ValueError
+    assert export_pdfs(tmp_path / "does-not-exist", dest) == 0
+    not_a_dir = tmp_path / "file.txt"
+    not_a_dir.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        export_pdfs(not_a_dir, dest)
+
+    # Exporting a directory onto itself is a no-op
+    assert export_pdfs(dest, dest) == 0
+
+
+def test_convert_receipts_syncs_pdfs_and_lazy_browser(tmp_path, monkeypatch):
+    receipts_dir = tmp_path / "receipts"
+    pdfs_dir = tmp_path / "pdfs"
+    day_dir = receipts_dir / "2026-10/2026-10-15"
+    day_dir.mkdir(parents=True)
+    detail = {
+        "id": "conv1",
+        "timestamp": "2026-10-15T12:00:00+02:00",
+        "positions": [{"name": "Apfel", "total": 150}],
+        "sum": 150,
+    }
+    (day_dir / "2026-10-15_conv1.json").write_text(json.dumps(detail), encoding="utf-8")
+
+    renderer_mock = MagicMock()
+    monkeypatch.setattr("kaufland_api.archive.renderer", renderer_mock)
+    monkeypatch.setattr("kaufland_api.archive.render_receipt", _fake_render_receipt)
+
+    # Non-matching range should not launch Chromium
+    assert (
+        convert_receipts(
+            receipts_dir,
+            since="2026-11-01",
+            until="2026-11-30",
+            pdf_output=pdfs_dir,
+        )
+        == 0
+    )
+    renderer_mock.assert_not_called()
+
+    # Matching range renders and syncs PDF
+    assert (
+        convert_receipts(
+            receipts_dir,
+            since="2026-10-01",
+            until="2026-10-31",
+            pdf_output=pdfs_dir,
+        )
+        == 1
+    )
+    assert renderer_mock.call_count == 1
+    assert (pdfs_dir / "2026/10/2026-10-15_conv1.pdf").is_file()
+
+
+def test_cli_export_pdfs_and_pdf_output_flags(tmp_path, monkeypatch, capsys):
+    from kaufland_api.cli import main
+
+    source = tmp_path / "receipts"
+    dest = tmp_path / "pdfs"
+    day_dir = source / "2026-11/2026-11-28"
+    day_dir.mkdir(parents=True)
+    (day_dir / "2026-11-28_cli1.pdf").write_bytes(b"cli-pdf")
+
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "kaufland",
+            "export-pdfs",
+            "--input",
+            str(source),
+            "--output",
+            str(dest),
+            "--since",
+            "2026-11-01",
+            "--until",
+            "2026-11-30",
+        ],
+    )
+    assert main() == 0
+    assert "Exported 1 PDFs" in capsys.readouterr().out
+    assert (dest / "2026/11/2026-11-28_cli1.pdf").read_bytes() == b"cli-pdf"
+
+    # --no-pdf-export passes pdf_output=None to convert_receipts
+    convert_mock = Mock(return_value=0)
+    monkeypatch.setattr("kaufland_api.cli.convert_receipts", convert_mock)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["kaufland", "convert", "--output", str(source), "--no-pdf-export"],
+    )
+    assert main() == 0
+    assert convert_mock.call_args.kwargs["pdf_output"] is None
+
+    # --pdf-output passes custom path to convert_receipts
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "kaufland",
+            "convert",
+            "--output",
+            str(source),
+            "--pdf-output",
+            str(dest),
+        ],
+    )
+    assert main() == 0
+    assert convert_mock.call_args.kwargs["pdf_output"] == dest

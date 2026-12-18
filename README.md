@@ -57,24 +57,41 @@ are minor units (cents). HTML, JPG and PDF show euros. Refund lines are a
 second file with `-return-1` before the extension. Only purchases where the
 Kaufland Card was scanned are available.
 
-Run the same command again after an interruption. Existing JSON is reused and
-JPG/PDF files are rebuilt. Use `--overwrite` to replace saved JSON with a
-fresh listing.
+Run the same command again after an interruption or when new purchases arrive.
+Receipts whose JSON, summary, HTML, JPG and PDF files are already complete on
+disk (checked per receipt ID, including any `-return-N` files) are skipped
+without launching Chromium. Use `--overwrite` to re-fetch and re-render them.
+
+By default, `download` and `convert` also copy PDFs into a `YYYY/MM` folder
+structure under `pdfs/` (override with `--pdf-output DIR` or disable with
+`--no-pdf-export`):
+
+```text
+pdfs/
+  2026/
+    10/
+      2026-10-24_<receipt-id>.pdf
+```
 
 ```sh
 uv run kaufland download --output receipts --overwrite
-uv run kaufland convert --output receipts
+uv run kaufland download --no-pdf-export
+uv run kaufland convert --output receipts --pdf-output pdfs
+uv run kaufland export-pdfs --input receipts --output pdfs
 ```
 
 `convert` rebuilds HTML, JPG and PDF from local JSON without logging in.
-Individual receipt failures are recorded in `receipts/failures.json`; the
-download continues and exits with status 1.
+`export-pdfs` copies existing PDFs from the receipt archive into `YYYY/MM`
+folders without logging in or launching Chromium, skipping files that are
+already up-to-date. Individual receipt failures are recorded in
+`receipts/failures.json`; the download continues and exits with status 1.
 
 ```sh
 uv run kaufland download --period this-month
 uv run kaufland download --period last-month
 uv run kaufland download --since 2026-10-01 --until 2026-10-31
 uv run kaufland convert --period this-year
+uv run kaufland export-pdfs --period this-year
 ```
 
 Both endpoints are inclusive. Presets use your computer's local date. Epoch
@@ -88,7 +105,7 @@ uv run kaufland --auth-file /private/path/auth.json download --output /private/p
 ## Python API
 
 ```python
-from kaufland_api import KauflandApi, download_receipts
+from kaufland_api import KauflandApi, download_receipts, export_pdfs
 
 api = KauflandApi(
     "de", "DE", refresh_token="YOUR_REFRESH_TOKEN", user_id="YOUR_USER_ID"
@@ -96,7 +113,10 @@ api = KauflandApi(
 for transaction in api.iter_receipts(period="last-month"):
     print(transaction["id"], transaction.get("sum"))
 
-download_receipts(api, "receipts", since="2026-10-01", until="2026-10-31")
+download_receipts(
+    api, "receipts", since="2026-10-01", until="2026-10-31", pdf_output="pdfs"
+)
+export_pdfs("receipts", "pdfs", period="this-year")
 ```
 
 ## Development
