@@ -254,7 +254,6 @@ def test_download_skips_complete_receipts_and_avoids_launching_browser(
     render_mock = Mock(side_effect=_fake_render_receipt)
     monkeypatch.setattr("kaufland_api.archive.render_receipt", render_mock)
 
-    # First run renders and exports PDFs (including -return-1)
     assert download_receipts(
         api, receipts_dir, progress=lambda _: None, pdf_output=pdfs_dir
     ) == (1, [])
@@ -323,7 +322,6 @@ def test_download_same_day_multiple_receipts_and_overwrite(tmp_path, monkeypatch
     assert render_mock.call_args.args[1]["id"] == "evening"
     assert (receipts_dir / "2026-11/2026-11-28/2026-11-28_evening.pdf").is_file()
 
-    # overwrite=True re-renders both receipts
     render_mock.reset_mock()
     assert download_receipts(
         api, receipts_dir, overwrite=True, progress=lambda _: None
@@ -356,7 +354,6 @@ def test_export_pdfs_layouts_filtering_and_idempotency(tmp_path):
     )
     (legacy_dir / "receipt.pdf").write_bytes(b"legacy-pdf")
 
-    # Date-filtered export
     assert export_pdfs(source, dest, since="2026-11-01", until="2026-11-30") == 2
     assert (dest / "2026/11/2026-11-28_abc.pdf").read_bytes() == b"main-v1"
     assert (dest / "2026/11/2026-11-28_abc-return-1.pdf").read_bytes() == b"return-v1"
@@ -368,10 +365,8 @@ def test_export_pdfs_layouts_filtering_and_idempotency(tmp_path):
     assert (dest / "2026/10/2026-10-05_old.pdf").read_bytes() == b"old-pdf"
     assert (dest / "2025/12/2025-12-31_deadbeef.pdf").read_bytes() == b"legacy-pdf"
 
-    # Repeat run copies nothing
     assert export_pdfs(source, dest) == 0
 
-    # Updating source triggers re-copy
     main_pdf.write_bytes(b"main-v2-updated")
     future_ns = main_pdf.stat().st_mtime_ns + 1_000_000_000
     os.utime(main_pdf, ns=(future_ns, future_ns))
@@ -385,7 +380,6 @@ def test_export_pdfs_layouts_filtering_and_idempotency(tmp_path):
     with pytest.raises(ValueError, match="not a directory"):
         export_pdfs(not_a_dir, dest)
 
-    # Exporting a directory onto itself is a no-op
     assert export_pdfs(dest, dest) == 0
 
 
@@ -460,7 +454,6 @@ def test_cli_export_pdfs_and_pdf_output_flags(tmp_path, monkeypatch, capsys):
     assert "Exported 1 PDFs" in capsys.readouterr().out
     assert (dest / "2026/11/2026-11-28_cli1.pdf").read_bytes() == b"cli-pdf"
 
-    # --no-pdf-export passes pdf_output=None to convert_receipts
     convert_mock = Mock(return_value=0)
     monkeypatch.setattr("kaufland_api.cli.convert_receipts", convert_mock)
     monkeypatch.setattr(
@@ -470,7 +463,6 @@ def test_cli_export_pdfs_and_pdf_output_flags(tmp_path, monkeypatch, capsys):
     assert main() == 0
     assert convert_mock.call_args.kwargs["pdf_output"] is None
 
-    # --pdf-output passes custom path to convert_receipts
     monkeypatch.setattr(
         "sys.argv",
         [
